@@ -750,6 +750,7 @@ function renderAlt(m3, em, mode) {
       '<button class="chip" data-mode="hls" aria-pressed="' + (mode === 'hls') + '">Luồng trực tiếp</button>' +
       '<button class="chip" data-mode="embed" aria-pressed="' + (mode === 'embed') + '">Trình phát dự phòng</button></div>');
   }
+  if (mode === 'embed') parts.push('<p class="note">Trình phát dự phòng không báo được giây đang xem nên không tự tiếp tục được.' + (m3 ? ' Hãy chọn “Luồng trực tiếp” để lưu vị trí xem.' : ' Tập này chỉ có trình phát nhúng.') + '</p>');
   const open = mode === 'embed' ? em : (m3 || em);
   if (open) parts.push('<a class="link" href="' + esc(open) + '" target="_blank" rel="noopener noreferrer">Mở trình phát ở tab mới</a>');
   a.innerHTML = parts.join('');
@@ -932,6 +933,7 @@ const docId = slug => encodeURIComponent(slug).replace(/\./g, '%2E');
 const safeKey = k => String(k).replace(/[.\/\[\]*`~]/g, '_');
 const pushTimers = {};
 async function cloudPush(slug) {
+  delete pushTimers[slug];
   const col = histCol(); if (!col) return;
   const h = store.get('rm_hist', []).find(x => x.slug === slug); if (!h) return;
   const pos = store.get('rm_pos', {}), pre = slug + '|', eps = {};
@@ -1033,7 +1035,13 @@ async function initAuth(){
   const auth=firebase.auth();
   try{fdb=firebase.firestore();}catch(e){fdb=null;}
   auth.onAuthStateChanged(user=>{
-    curUser=user||null; if(user) cloudSync();
+    curUser=user||null;
+    if(user){
+      let prev=null; try{prev=localStorage.getItem('rm_uid');}catch(e){}
+      if(prev&&prev!==user.uid){store.set('rm_hist',[]);store.set('rm_pos',{});}
+      try{localStorage.setItem('rm_uid',user.uid);}catch(e){}
+      cloudSync();
+    }
     $('#accountBtn').textContent=user?(user.email||'Tài khoản'):'Đăng nhập';
     $('#signInBtn').hidden=!!user; $('#signUpBtn').hidden=!!user; $('#signOutBtn').hidden=!user;
     setAuthMessage(user?'Đang đăng nhập: '+user.email:'Chưa đăng nhập.');
@@ -1058,7 +1066,22 @@ async function authAction(action){
 }
 $('#signInBtn').addEventListener('click',()=>authAction('in'));
 $('#signUpBtn').addEventListener('click',()=>authAction('up'));
-$('#signOutBtn').addEventListener('click',async()=>{try{const a=await getAuth();if(a)await a.signOut();}catch(e){setAuthMessage(e.message);}});
+function clearLocalAccount(){
+  store.set('rm_hist',[]); store.set('rm_pos',{});
+  try{localStorage.removeItem('rm_uid');}catch(e){}
+  const k=parseHash().kind;
+  if(k==='history') mountLocal('history'); else if(k==='home') refreshContinue();
+}
+$('#signOutBtn').addEventListener('click',async()=>{
+  try{
+    const a=await getAuth(); if(!a) return;
+    if(tracker) tracker.flush(false);
+    const pend=Object.keys(pushTimers); pend.forEach(k=>clearTimeout(pushTimers[k]));
+    try{ await Promise.all(pend.map(cloudPush)); }catch(e){}
+    await a.signOut();
+    clearLocalAccount();
+  }catch(e){setAuthMessage(e.message);}
+});
 getAuth();
 
 route();
