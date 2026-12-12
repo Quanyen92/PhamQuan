@@ -105,6 +105,7 @@ main{padding-top:16px;padding-bottom:24px;min-height:60dvh}
 
 .player{position:relative;width:100%;aspect-ratio:16/9;background:#000 center/cover no-repeat}
 .player.idle::before{content:"";position:absolute;inset:0;background:rgba(0,0,0,.5)}
+.resume-toast{position:absolute;left:10px;bottom:58px;z-index:3;background:rgba(0,0,0,.78);color:#f4d6a2;padding:6px 10px;border-radius:8px;font-size:12px;font-weight:700;pointer-events:none}
 .player iframe,.player video{position:absolute;inset:0;width:100%;height:100%;border:0;background:#000}
 .play{position:absolute;inset:0;z-index:1;display:grid;place-items:center;width:68px;height:68px;margin:auto;border:0;border-radius:50%;background:var(--accent);color:var(--accent-ink)}
 .play svg{width:28px;height:28px;margin-left:3px}
@@ -332,6 +333,7 @@ const norm = it => ({
   sub: it.original_name || '',
   q: String(it.quality || '').trim()
 });
+const withPos = x => { const o = store.get('rm_pos', {})[x.slug + '|' + x.epSlug]; return o && o.p > 5 ? Object.assign({}, x, { badge: (x.badge || '') + ' · ' + fmtT(o.p) }) : x; };
 const cardHtml = n => '<a class="card" href="#film/' + encodeURIComponent(n.slug) + '">' +
   '<div class="poster" data-i="' + esc(initial(n.name)) + '">' +
   (n.thumb ? '<img src="' + esc(n.thumb) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">' : '') +
@@ -434,10 +436,10 @@ function mountLocal(kind) {
   const c = LOCAL[kind], items = store.get(c.k, []);
   view.innerHTML = '<div class="seg2">' + Object.keys(LOCAL).map(k => '<a href="#' + k + '"' + (k === kind ? ' class="on"' : '') + '>' + esc(LOCAL[k].t) + '</a>').join('') + '</div>' +
     '<div class="sec-head"><h1>' + esc(c.t) + '<small>' + items.length + ' phim</small></h1>' + (items.length ? '<button id="clear">Xóa tất cả</button>' : '') + '</div>' +
-    (items.length ? '<div class="grid">' + items.map(cardHtml).join('') + '</div>' : '<p class="note">' + esc(c.e) + '</p>');
+    (items.length ? '<div class="grid">' + items.map(x => cardHtml(kind === 'history' ? withPos(x) : x)).join('') + '</div>' : '<p class="note">' + esc(c.e) + '</p>');
   const b = $('#clear');
   if (b) b.onclick = () => {
-    if (b.dataset.s) { store.set(c.k, []); mountLocal(kind); return; }
+    if (b.dataset.s) { store.set(c.k, []); if (kind === 'history') { store.set('rm_pos', {}); cloudClear(); } mountLocal(kind); return; }
     b.dataset.s = '1'; b.textContent = 'Bấm lần nữa để xóa';
     setTimeout(() => { if (b.isConnected) { delete b.dataset.s; b.textContent = 'Xóa tất cả'; } }, 3000);
   };
@@ -452,7 +454,7 @@ function railHtml(title, go, body, i) {
 function refreshContinue() {
   const h = store.get('rm_hist', []).slice(0, 12), f = store.get('rm_fav', []).slice(0, 12);
   const c = $('#cont'), v = $('#favs');
-  if (c) c.innerHTML = h.length ? railHtml('Tiếp tục xem', 'history', h.map(cardHtml).join('')) : '';
+  if (c) c.innerHTML = h.length ? railHtml('Tiếp tục xem', 'history', h.map(x => cardHtml(withPos(x))).join('')) : '';
   if (v) v.innerHTML = f.length ? railHtml('Ưa thích của bạn', 'fav', f.map(cardHtml).join('')) : '';
 }
 
@@ -518,6 +520,7 @@ let filmToken = 0;
 let playToken = 0;
 let hls = null;
 let hlsPromise = null;
+let tracker = null;
 let navCount = 0;
 
 function loadHls() {
@@ -533,6 +536,7 @@ function loadHls() {
 }
 
 function stopPlayer() {
+  if (tracker) { tracker.flush(true); tracker = null; }
   if (hls) { try { hls.destroy(); } catch (e) { /* bỏ qua */ } hls = null; }
   const p = $('#player');
   if (p) {
@@ -761,11 +765,38 @@ function mountEmbed(box, url) {
   box.append(f);
 }
 
+function attachProgress(v, box) {
+  const slug = cur.slug, ep = cur.eps[cur.sIdx].items[cur.eIdx].slug || String(cur.eIdx);
+  const startAt = posGet(slug, ep);
+  let last = 0, resumed = false;
+  const flush = force => {
+    const d = v.duration, p = v.currentTime;
+    if (!isFinite(d) || d <= 0 || p < 5) return;
+    if (p / d > 0.95 || d - p < 45) posSet(slug, ep, 0, d); else posSet(slug, ep, p, d);
+    cloudPushSoon(slug, !!force);
+  };
+  tracker = { flush };
+  v.addEventListener('loadedmetadata', () => {
+    if (resumed) return; resumed = true;
+    if (startAt > 0 && v.duration - startAt > 30) {
+      if (Math.abs(v.currentTime - startAt) > 3) { try { v.currentTime = startAt; } catch (e) { /* bỏ qua */ } }
+      const t = document.createElement('div');
+      t.className = 'resume-toast'; t.textContent = 'Tiếp tục từ ' + fmtT(startAt);
+      box.append(t); setTimeout(() => t.remove(), 5000);
+    }
+  });
+  v.addEventListener('timeupdate', () => { const n = Date.now(); if (n - last > 5000) { last = n; flush(false); } });
+  v.addEventListener('pause', () => flush(true));
+  v.addEventListener('ended', () => flush(true));
+  return startAt;
+}
+
 async function mountHls(box, url, token, onFail) {
   const v = document.createElement('video');
   v.controls = true; v.autoplay = true; v.playsInline = true;
   v.setAttribute('playsinline', '');
   box.append(v);
+  const startAt = attachProgress(v, box);
   if (v.canPlayType('application/vnd.apple.mpegurl')) {
     v.addEventListener('error', onFail, { once: true });
     v.src = url;
@@ -775,7 +806,7 @@ async function mountHls(box, url, token, onFail) {
   try { await loadHls(); } catch (e) { if (token === playToken) onFail(); return; }
   if (token !== playToken) return;
   if (!window.Hls || !window.Hls.isSupported()) { onFail(); return; }
-  hls = new window.Hls();
+  hls = new window.Hls(startAt > 5 ? { startPosition: startAt } : {});
   hls.on(window.Hls.Events.ERROR, (_, d) => { if (d && d.fatal) onFail(); });
   hls.loadSource(url);
   hls.attachMedia(v);
@@ -790,6 +821,7 @@ function saveHistory(it) {
     q: '', server: eps[sIdx].server_name || '', epSlug: it.slug, epName: it.name, t: Date.now()
   });
   store.set('rm_hist', h.slice(0, 40));
+  cloudPushSoon(slug, true);
 }
 
 async function play() {
@@ -883,6 +915,64 @@ $('#searchForm').addEventListener('submit', e => {
 });
 
 
+
+/* ---------- Lịch sử xem dở: lưu vị trí + đồng bộ Firestore ---------- */
+const fmtT = sec => { sec = Math.max(0, Math.floor(sec)); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
+const posKey = (slug, ep) => slug + '|' + ep;
+function posGet(slug, ep) { const o = store.get('rm_pos', {})[posKey(slug, ep)]; return o && o.p > 5 ? o.p : 0; }
+function posSet(slug, ep, p, d) {
+  const m = store.get('rm_pos', {});
+  m[posKey(slug, ep)] = { p: Math.floor(p), d: Math.floor(d), t: Date.now() };
+  const ks = Object.keys(m);
+  if (ks.length > 300) ks.sort((a, b) => (m[a].t || 0) - (m[b].t || 0)).slice(0, ks.length - 300).forEach(k => delete m[k]);
+  store.set('rm_pos', m);
+}
+const histCol = () => fdb && curUser ? fdb.collection('users').doc(curUser.uid).collection('history') : null;
+const docId = slug => encodeURIComponent(slug).replace(/\./g, '%2E');
+const safeKey = k => String(k).replace(/[.\/\[\]*`~]/g, '_');
+const pushTimers = {};
+async function cloudPush(slug) {
+  const col = histCol(); if (!col) return;
+  const h = store.get('rm_hist', []).find(x => x.slug === slug); if (!h) return;
+  const pos = store.get('rm_pos', {}), pre = slug + '|', eps = {};
+  for (const k in pos) if (k.startsWith(pre)) { const ep = k.slice(pre.length); eps[safeKey(ep)] = { e: ep, p: pos[k].p, d: pos[k].d, t: pos[k].t || 0 }; }
+  try { await col.doc(docId(slug)).set(JSON.parse(JSON.stringify(Object.assign({}, h, { eps }))), { merge: true }); } catch (e) { /* mạng lỗi: lần sau đồng bộ lại */ }
+}
+function cloudPushSoon(slug, force) {
+  if (!histCol()) return;
+  clearTimeout(pushTimers[slug]);
+  if (force) { cloudPush(slug); return; }
+  pushTimers[slug] = setTimeout(() => cloudPush(slug), 15000);
+}
+async function cloudSync() {
+  const col = histCol(); if (!col) return;
+  try {
+    const snap = await col.orderBy('t', 'desc').limit(40).get();
+    const remote = new Map(); snap.forEach(d => { const r = d.data(); if (r && r.slug) remote.set(r.slug, r); });
+    const local = store.get('rm_hist', []), pos = store.get('rm_pos', {});
+    const merged = new Map(local.map(x => [x.slug, x]));
+    remote.forEach((r, slug) => {
+      const eps = r.eps || {}; delete r.eps;
+      for (const k in eps) { const e = eps[k], key = posKey(slug, e.e); if (!pos[key] || (pos[key].t || 0) < (e.t || 0)) pos[key] = { p: e.p, d: e.d, t: e.t }; }
+      const l = merged.get(slug);
+      if (!l || (l.t || 0) < (r.t || 0)) merged.set(slug, r);
+    });
+    const list = Array.from(merged.values()).sort((a, b) => (b.t || 0) - (a.t || 0)).slice(0, 40);
+    store.set('rm_hist', list); store.set('rm_pos', pos);
+    local.forEach(l => { const r = remote.get(l.slug); if (!r || (l.t || 0) > (r.t || 0)) cloudPush(l.slug); });
+    const k = parseHash().kind;
+    if (k === 'history') mountLocal('history'); else if (k === 'home') refreshContinue();
+  } catch (e) {
+    setAuthMessage('Đã đăng nhập nhưng chưa đồng bộ được lịch sử (kiểm tra Firestore Rules).');
+  }
+}
+async function cloudClear() {
+  const col = histCol(); if (!col) return;
+  try { const snap = await col.get(); const b = fdb.batch(); snap.forEach(d => b.delete(d.ref)); await b.commit(); } catch (e) { /* bỏ qua */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden && tracker) tracker.flush(true); });
+window.addEventListener('pagehide', () => { if (tracker) tracker.flush(true); });
+
 /* ---------- Hồ sơ cá nhân & đăng nhập email (Firebase Auth) ---------- */
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyAsXFkj99yc7jH273PgOgPnwQUp2yTDFQY",
@@ -896,6 +986,7 @@ const accountPanel = $('#accountPanel');
 const authStatus = $('#authStatus');
 const authEmail = $('#authEmail');
 const authPassword = $('#authPassword');
+let fdb=null, curUser=null;
 function setAuthMessage(message){ if(authStatus) authStatus.textContent = message; }
 $('#accountBtn').addEventListener('click', () => { accountPanel.hidden = !accountPanel.hidden; });
 $('#closeAccount').addEventListener('click', () => { accountPanel.hidden = true; });
@@ -927,12 +1018,12 @@ function applyPersonalPhoto(data){
 }
 try{ applyPersonalPhoto(localStorage.getItem('qd_personal_photo') || DEFAULT_PERSONAL_PHOTO); }catch(e){ applyPersonalPhoto(DEFAULT_PERSONAL_PHOTO); }
 function firebaseReady(){
-  return window.firebase && FIREBASE_CONFIG.apiKey !== 'YOUR_FIREBASE_API_KEY' && FIREBASE_CONFIG.projectId !== 'YOUR_PROJECT_ID';
+  return !!FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.apiKey !== 'YOUR_FIREBASE_API_KEY' && FIREBASE_CONFIG.projectId !== 'YOUR_PROJECT_ID';
 }
 function loadFirebase(){
   return new Promise((resolve,reject)=>{
-    if(window.firebase){resolve();return;}
-    const urls=['https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js','https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js'];
+    if(window.firebase&&firebase.firestore){resolve();return;}
+    const urls=['https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js','https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js','https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js'];
     let i=0; const next=()=>{if(i===urls.length){resolve();return;} const sc=document.createElement('script');sc.src=urls[i++];sc.onload=next;sc.onerror=()=>reject(new Error('Không tải được Firebase SDK'));document.head.appendChild(sc);}; next();
   });
 }
@@ -940,7 +1031,9 @@ async function initAuth(){
   if(!firebaseReady()){setAuthMessage('Chưa cấu hình Firebase. Hãy điền apiKey, authDomain, projectId và appId trong FIREBASE_CONFIG; sau đó bật Email/Password trong Firebase Authentication.');return null;}
   await loadFirebase(); if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
   const auth=firebase.auth();
+  try{fdb=firebase.firestore();}catch(e){fdb=null;}
   auth.onAuthStateChanged(user=>{
+    curUser=user||null; if(user) cloudSync();
     $('#accountBtn').textContent=user?(user.email||'Tài khoản'):'Đăng nhập';
     $('#signInBtn').hidden=!!user; $('#signUpBtn').hidden=!!user; $('#signOutBtn').hidden=!user;
     setAuthMessage(user?'Đang đăng nhập: '+user.email:'Chưa đăng nhập.');
@@ -949,6 +1042,10 @@ async function initAuth(){
 }
 let authPromise=null;
 async function getAuth(){ if(!authPromise) authPromise=initAuth(); return authPromise; }
+function authErr(e){
+  const m={'auth/operation-not-allowed':'Chưa bật Email/Password trong Firebase Authentication.','auth/unauthorized-domain':'Tên miền này chưa được thêm vào Authorized domains.','auth/email-already-in-use':'Email đã có tài khoản, hãy bấm Đăng nhập.','auth/invalid-credential':'Sai email hoặc mật khẩu.','auth/wrong-password':'Sai email hoặc mật khẩu.','auth/user-not-found':'Email chưa có tài khoản, hãy bấm Tạo tài khoản.','auth/invalid-email':'Email không hợp lệ.','auth/weak-password':'Mật khẩu cần ít nhất 6 ký tự.','auth/network-request-failed':'Lỗi mạng, hãy thử lại.','auth/too-many-requests':'Thử quá nhiều lần, hãy đợi một lúc rồi thử lại.'};
+  return 'Lỗi đăng nhập: '+(m[e&&e.code]||(e&&e.message)||'Vui lòng kiểm tra cấu hình.');
+}
 async function authAction(action){
   const email=authEmail.value.trim(), password=authPassword.value;
   if(!email || !password){setAuthMessage('Vui lòng nhập email và mật khẩu.');return;}
@@ -957,7 +1054,7 @@ async function authAction(action){
     if(action==='in') await auth.signInWithEmailAndPassword(email,password);
     else await auth.createUserWithEmailAndPassword(email,password);
     authPassword.value='';
-  }catch(err){setAuthMessage('Lỗi đăng nhập: '+(err.message||'Vui lòng kiểm tra cấu hình và thông tin.'));}
+  }catch(err){setAuthMessage(authErr(err));}
 }
 $('#signInBtn').addEventListener('click',()=>authAction('in'));
 $('#signUpBtn').addEventListener('click',()=>authAction('up'));
