@@ -188,6 +188,11 @@ body{padding-bottom:calc(76px + env(safe-area-inset-bottom,0px))}
 .seg2{display:flex;gap:4px;margin-bottom:16px;padding:4px;border-radius:999px;border:1px solid var(--line);background:var(--surface)}
 .seg2 a{flex:1;padding:8px 10px;border-radius:999px;text-align:center;font-size:14px;font-weight:600;color:var(--muted)}
 .seg2 a.on{background:var(--accent);color:var(--accent-ink)}
+.seg2 button{flex:1;padding:8px 10px;border:0;border-radius:999px;background:none;text-align:center;font-size:14px;font-weight:600;color:var(--muted)}
+.seg2 button.on{background:var(--accent);color:var(--accent-ink)}
+.seg2.mini{margin-bottom:12px}
+.rank{position:absolute;left:6px;top:6px;z-index:1;min-width:24px;height:24px;padding:0 6px;display:grid;place-items:center;border-radius:8px;background:rgba(0,0,0,.72);color:#fff;font-size:13px;font-weight:800}
+.rank.top3{background:var(--accent);color:var(--accent-ink)}
 @media (min-width:720px){
   .bnav{left:50%;right:auto;bottom:14px;width:520px;transform:translateX(-50%);border:1px solid var(--line);border-radius:20px}
   .slide{flex-basis:560px}
@@ -251,6 +256,7 @@ const PAGES_PER_LOAD = 2;
 const TABS = [
   { id: 'home', label: 'Trang chủ' },
   { id: 'new', label: 'Mới cập nhật' },
+  { id: 'top', label: 'Xem nhiều' },
   { id: 'list/phim-le', label: 'Phim lẻ' },
   { id: 'list/phim-bo', label: 'Phim bộ' },
   { id: 'list/tv-shows', label: 'TV Shows' },
@@ -470,7 +476,7 @@ function mountHome() {
   const my = ++homeToken;
   if (io) io.disconnect();
   if (homeIo) homeIo.disconnect();
-  view.innerHTML = '<div class="hero" id="hero"><div class="slide sk"></div><div class="slide sk"></div></div><div id="cont"></div><div id="favs"></div>' +
+  view.innerHTML = '<div class="hero" id="hero"><div class="slide sk"></div><div class="slide sk"></div></div><div id="cont"></div><div id="favs"></div><div id="topHome"></div>' +
     RAILS.map((r, i) => railHtml(r.title, r.go, SK.repeat(6), i)).join('');
   refreshContinue();
   homeLoad = async i => {
@@ -495,11 +501,14 @@ function mountHome() {
     if (e.isIntersecting) { homeIo.unobserve(e.target); homeLoad(Number(e.target.dataset.i)); }
   }), { rootMargin: '400px' });
   view.querySelectorAll('.rsec[data-i]').forEach(s => homeIo.observe(s));
+  loadTopHome('day');
 }
 
 view.addEventListener('click', e => {
   const b = e.target.closest('.rbtn');
   if (b) { const r = $('.rail', b.parentElement); r.scrollBy({ left: Number(b.dataset.d) * r.clientWidth * 0.85, behavior: 'smooth' }); return; }
+  const tp = e.target.closest('[data-tp]');
+  if (tp) { loadTopHome(tp.dataset.tp); return; }
   const t = e.target.closest('[data-retry]');
   if (t && homeLoad) homeLoad(Number(t.dataset.retry));
 });
@@ -782,7 +791,7 @@ function attachProgress(v, box) {
       box.append(t); setTimeout(() => t.remove(), 5000);
     }
   });
-  v.addEventListener('timeupdate', () => { const n = Date.now(); if (n - last > 5000) { last = n; flush(false); } });
+  v.addEventListener('timeupdate', () => { const n = Date.now(); if (n - last > 3000) { last = n; flush(false); } });
   v.addEventListener('pause', () => flush(true));
   v.addEventListener('ended', () => flush(true));
   return startAt;
@@ -819,6 +828,7 @@ function saveHistory(it) {
   });
   store.set('rm_hist', h.slice(0, 40));
   cloudPushSoon(slug, true);
+  countView(slug, m);
 }
 
 async function play() {
@@ -873,7 +883,7 @@ const qInput = $('#q');
 function show(kind, arg) {
   const key = kind + (arg ? '/' + arg : '');
   listKey = key;
-  setActive(key);
+  setActive(kind === 'top' ? 'top' : key);
   homeToken++;
   if (homeIo) homeIo.disconnect();
   $('#personal').hidden = !(kind === 'home' || !kind);
@@ -886,6 +896,7 @@ function show(kind, arg) {
   else if (kind === 'country' && arg) mountList({ title: tab ? tab.label : 'Quốc gia', endpoint: '/films/quoc-gia/' + encodeURIComponent(arg) });
   else if (kind === 'search' && arg) { qInput.value = arg; mountList({ title: 'Kết quả cho “' + arg + '”', endpoint: '/films/search?keyword=' + encodeURIComponent(arg) }); }
   else if (kind === 'fav' || kind === 'history') mountLocal(kind);
+  else if (kind === 'top') mountTop(arg);
   else { listKey = 'home'; setActive('home'); $('#personal').hidden = false; mountHome(); }
 }
 
@@ -942,9 +953,9 @@ async function cloudPush(slug) {
 }
 function cloudPushSoon(slug, force) {
   if (!histCol()) return;
-  clearTimeout(pushTimers[slug]);
-  if (force) { cloudPush(slug); return; }
-  pushTimers[slug] = setTimeout(() => cloudPush(slug), 15000);
+  if (force) { clearTimeout(pushTimers[slug]); cloudPush(slug); return; }
+  if (pushTimers[slug]) return; /* đã hẹn sẵn: không reset, để đảm bảo cứ ~10s đẩy lên một lần */
+  pushTimers[slug] = setTimeout(() => cloudPush(slug), 10000);
 }
 async function cloudSync() {
   const col = histCol(); if (!col) return;
@@ -985,6 +996,79 @@ async function cloudClear() {
 document.addEventListener('visibilitychange', () => { if (document.hidden && tracker) tracker.flush(true); });
 window.addEventListener('pagehide', () => { if (tracker) tracker.flush(true); });
 window.addEventListener('beforeunload', () => { if (tracker) tracker.flush(true); });
+document.addEventListener('freeze', () => { if (tracker) tracker.flush(true); });
+
+/* ---------- Top xem nhiều (đếm lượt xem bằng Firestore: stats/{kỳ}/films/{phim}) ---------- */
+const vnNow = () => new Date(Date.now() + 7 * 3600 * 1000);
+const dayKey = () => 'd' + vnNow().toISOString().slice(0, 10).replace(/-/g, '');
+const monthKey = () => 'm' + vnNow().toISOString().slice(0, 7).replace('-', '');
+const periodKey = per => per === 'month' ? monthKey() : dayKey();
+const periodName = per => per === 'month' ? 'tháng này' : 'hôm nay';
+async function countView(slug, m) {
+  if (!fdb || !curUser || !window.firebase) return;
+  const dk = dayKey(), mk = monthKey();
+  const seen = store.get('rm_vw', {});
+  if (seen.d !== dk) { seen.d = dk; seen.s = []; }
+  if (seen.s.includes(slug)) return; /* mỗi phim chỉ tính 1 lượt/ngày trên mỗi thiết bị */
+  seen.s.push(slug); store.set('rm_vw', seen);
+  const base = { slug, name: m.name || slug, thumb: thumbOf(m), sub: m.original_name || '', badge: String(m.current_episode || '').trim(), t: Date.now() };
+  const id = docId(slug);
+  try {
+    await Promise.all([dk, mk].map(k => fdb.collection('stats').doc(k).collection('films').doc(id)
+      .set(Object.assign({}, base, { count: firebase.firestore.FieldValue.increment(1) }), { merge: true })));
+  } catch (e) {
+    const v = store.get('rm_vw', {}); if (v.d === dk) { v.s = (v.s || []).filter(x => x !== slug); store.set('rm_vw', v); }
+  }
+}
+const topCache = {};
+async function fetchTop(per, n) {
+  const key = periodKey(per) + ':' + n, hit = topCache[key];
+  if (hit && Date.now() - hit.t < 60000) return hit.d;
+  await getAuth();
+  if (!fdb) { const e = new Error('nofb'); e.code = 'nofb'; throw e; }
+  const snap = await fdb.collection('stats').doc(periodKey(per)).collection('films').orderBy('count', 'desc').limit(n).get();
+  const out = []; snap.forEach(d => { const r = d.data(); if (r && r.slug) out.push(r); });
+  topCache[key] = { t: Date.now(), d: out };
+  return out;
+}
+const topCard = (r, i) => {
+  const n = { slug: r.slug, name: r.name, thumb: safeUrl(r.thumb), badge: r.badge || '', sub: r.sub || '', q: (Number(r.count) || 0).toLocaleString('vi-VN') + ' lượt' };
+  return cardHtml(n).replace('</div><div class="title">', '<span class="rank' + (i < 3 ? ' top3' : '') + '">' + (i + 1) + '</span></div><div class="title">');
+};
+const topErr = e => e && e.code === 'nofb' ? '' : (e && e.code === 'permission-denied' ? 'Chưa đọc được bảng xếp hạng (kiểm tra Firestore Rules cho stats).' : 'Không tải được bảng xếp hạng. Thử lại sau.');
+const topEmpty = per => 'Chưa có lượt xem ' + periodName(per) + '. Đăng nhập và xem phim để tạo bảng xếp hạng.';
+async function loadTopHome(per) {
+  const box = $('#topHome'); if (!box) return;
+  const my = homeToken;
+  const tg = '<div class="seg2 mini"><button data-tp="day"' + (per === 'day' ? ' class="on"' : '') + '>Hôm nay</button><button data-tp="month"' + (per === 'month' ? ' class="on"' : '') + '>Tháng này</button></div>';
+  box.innerHTML = railHtml('Top xem nhiều', 'top/' + per, SK.repeat(6)).replace('<div class="rail-wrap">', tg + '<div class="rail-wrap">');
+  const rail = $('.rail', box);
+  try {
+    const items = await fetchTop(per, 12);
+    if (my !== homeToken || !box.isConnected) return;
+    if (!items.length) { rail.parentElement.outerHTML = '<p class="note">' + esc(topEmpty(per)) + '</p>'; return; }
+    rail.innerHTML = items.map(topCard).join('');
+  } catch (e) {
+    if (my !== homeToken || !box.isConnected) return;
+    const t = topErr(e);
+    if (!t) { box.innerHTML = ''; return; }
+    rail.parentElement.outerHTML = '<p class="note err">' + esc(t) + '</p>';
+  }
+}
+async function mountTop(arg) {
+  listToken++; if (io) io.disconnect();
+  const my = ++homeToken, per = arg === 'month' ? 'month' : 'day';
+  view.innerHTML = '<div class="seg2"><a href="#top/day"' + (per === 'day' ? ' class="on"' : '') + '>Hôm nay</a><a href="#top/month"' + (per === 'month' ? ' class="on"' : '') + '>Tháng này</a></div>' +
+    '<div class="sec-head"><h1>Top xem nhiều<small>' + esc(periodName(per)) + '</small></h1></div><div id="topBody"><p class="note">Đang tải…</p></div>';
+  try {
+    const items = await fetchTop(per, 50);
+    if (my !== homeToken) return;
+    $('#topBody').innerHTML = items.length ? '<div class="grid">' + items.map(topCard).join('') + '</div>' : '<p class="note">' + esc(topEmpty(per)) + '</p>';
+  } catch (e) {
+    if (my !== homeToken) return;
+    $('#topBody').innerHTML = '<p class="note err">' + esc(topErr(e) || 'Chưa cấu hình Firebase nên chưa có bảng xếp hạng.') + '</p>';
+  }
+}
 
 /* ---------- Hồ sơ cá nhân & đăng nhập email (Firebase Auth) ---------- */
 const FIREBASE_CONFIG = {
@@ -1044,6 +1128,7 @@ async function initAuth(){
   if(!firebaseReady()){setAuthMessage('Chưa cấu hình Firebase. Hãy điền apiKey, authDomain, projectId và appId trong FIREBASE_CONFIG; sau đó bật Email/Password trong Firebase Authentication.');return null;}
   await loadFirebase(); if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
   const auth=firebase.auth();
+  try{ await auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); }catch(e){}
   try{fdb=firebase.firestore(); try{ await fdb.enablePersistence({synchronizeTabs:true}); }catch(e){ /* trình duyệt không hỗ trợ: vẫn có rm_dirty dự phòng */ }}catch(e){fdb=null;}
   auth.onAuthStateChanged(user=>{
     curUser=user||null;
