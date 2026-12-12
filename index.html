@@ -229,10 +229,6 @@ body{padding-bottom:calc(76px + env(safe-area-inset-bottom,0px))}
 
 <main class="wrap" id="view"></main>
 
-<footer class="wrap note-foot">
-  QUÂN ĐẸP TRAI · Dữ liệu phim lấy từ API công khai phim.nguonc.com. Website chỉ hiển thị danh sách và nhúng trình phát của nguồn.
-</footer>
-
 <nav class="bnav" id="bnav" aria-label="Điều hướng chính">
   <a href="#home" data-id="home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9a1 1 0 01-1 1h-4v-6H9v6H5a1 1 0 01-1-1z"/></svg><span>Trang chủ</span></a>
   <a href="#list/phim-le" data-id="list/phim-le"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M3 10h18M7 6l2 4M13 6l2 4"/></svg><span>Phim lẻ</span></a>
@@ -932,13 +928,17 @@ const histCol = () => fdb && curUser ? fdb.collection('users').doc(curUser.uid).
 const docId = slug => encodeURIComponent(slug).replace(/\./g, '%2E');
 const safeKey = k => String(k).replace(/[.\/\[\]*`~]/g, '_');
 const pushTimers = {};
+const dirtyGet = () => store.get('rm_dirty', []);
+const dirtyAdd = slug => { const d = dirtyGet(); if (!d.includes(slug)) { d.push(slug); store.set('rm_dirty', d); } };
+const dirtyDel = slug => { const d = dirtyGet(); if (d.includes(slug)) store.set('rm_dirty', d.filter(x => x !== slug)); };
 async function cloudPush(slug) {
   delete pushTimers[slug];
   const col = histCol(); if (!col) return;
   const h = store.get('rm_hist', []).find(x => x.slug === slug); if (!h) return;
+  dirtyAdd(slug);
   const pos = store.get('rm_pos', {}), pre = slug + '|', eps = {};
   for (const k in pos) if (k.startsWith(pre)) { const ep = k.slice(pre.length); eps[safeKey(ep)] = { e: ep, p: pos[k].p, d: pos[k].d, t: pos[k].t || 0 }; }
-  try { await col.doc(docId(slug)).set(JSON.parse(JSON.stringify(Object.assign({}, h, { eps }))), { merge: true }); } catch (e) { /* mạng lỗi: lần sau đồng bộ lại */ }
+  try { await col.doc(docId(slug)).set(JSON.parse(JSON.stringify(Object.assign({}, h, { eps }))), { merge: true }); dirtyDel(slug); } catch (e) { /* mạng lỗi/đóng tab: slug vẫn nằm trong rm_dirty, lần sau đăng nhập sẽ đồng bộ lại */ }
 }
 function cloudPushSoon(slug, force) {
   if (!histCol()) return;
@@ -952,6 +952,8 @@ async function cloudSync() {
     const snap = await col.orderBy('t', 'desc').limit(40).get();
     const remote = new Map(); snap.forEach(d => { const r = d.data(); if (r && r.slug) remote.set(r.slug, r); });
     const local = store.get('rm_hist', []), pos = store.get('rm_pos', {});
+    const localPos = JSON.parse(JSON.stringify(pos)), dirty = dirtyGet();
+    const remoteEps = new Map(); remote.forEach((r, slug) => remoteEps.set(slug, r.eps || {}));
     const merged = new Map(local.map(x => [x.slug, x]));
     remote.forEach((r, slug) => {
       const eps = r.eps || {}; delete r.eps;
@@ -961,7 +963,15 @@ async function cloudSync() {
     });
     const list = Array.from(merged.values()).sort((a, b) => (b.t || 0) - (a.t || 0)).slice(0, 40);
     store.set('rm_hist', list); store.set('rm_pos', pos);
-    local.forEach(l => { const r = remote.get(l.slug); if (!r || (l.t || 0) > (r.t || 0)) cloudPush(l.slug); });
+    local.forEach(l => {
+      const r = remote.get(l.slug);
+      let need = !r || (l.t || 0) > (r.t || 0) || dirty.includes(l.slug);
+      if (!need) {
+        const re = remoteEps.get(l.slug) || {}, pre = l.slug + '|';
+        for (const k in localPos) if (k.startsWith(pre)) { const e = re[safeKey(k.slice(pre.length))]; if (!e || (e.t || 0) < (localPos[k].t || 0)) { need = true; break; } }
+      }
+      if (need) cloudPush(l.slug);
+    });
     const k = parseHash().kind;
     if (k === 'history') mountLocal('history'); else if (k === 'home') refreshContinue();
   } catch (e) {
@@ -974,6 +984,7 @@ async function cloudClear() {
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden && tracker) tracker.flush(true); });
 window.addEventListener('pagehide', () => { if (tracker) tracker.flush(true); });
+window.addEventListener('beforeunload', () => { if (tracker) tracker.flush(true); });
 
 /* ---------- Hồ sơ cá nhân & đăng nhập email (Firebase Auth) ---------- */
 const FIREBASE_CONFIG = {
@@ -1033,12 +1044,12 @@ async function initAuth(){
   if(!firebaseReady()){setAuthMessage('Chưa cấu hình Firebase. Hãy điền apiKey, authDomain, projectId và appId trong FIREBASE_CONFIG; sau đó bật Email/Password trong Firebase Authentication.');return null;}
   await loadFirebase(); if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
   const auth=firebase.auth();
-  try{fdb=firebase.firestore();}catch(e){fdb=null;}
+  try{fdb=firebase.firestore(); try{ await fdb.enablePersistence({synchronizeTabs:true}); }catch(e){ /* trình duyệt không hỗ trợ: vẫn có rm_dirty dự phòng */ }}catch(e){fdb=null;}
   auth.onAuthStateChanged(user=>{
     curUser=user||null;
     if(user){
       let prev=null; try{prev=localStorage.getItem('rm_uid');}catch(e){}
-      if(prev&&prev!==user.uid){store.set('rm_hist',[]);store.set('rm_pos',{});}
+      if(prev&&prev!==user.uid){store.set('rm_hist',[]);store.set('rm_pos',{});store.set('rm_dirty',[]);}
       try{localStorage.setItem('rm_uid',user.uid);}catch(e){}
       cloudSync();
     }
@@ -1067,7 +1078,7 @@ async function authAction(action){
 $('#signInBtn').addEventListener('click',()=>authAction('in'));
 $('#signUpBtn').addEventListener('click',()=>authAction('up'));
 function clearLocalAccount(){
-  store.set('rm_hist',[]); store.set('rm_pos',{});
+  store.set('rm_hist',[]); store.set('rm_pos',{}); store.set('rm_dirty',[]);
   try{localStorage.removeItem('rm_uid');}catch(e){}
   const k=parseHash().kind;
   if(k==='history') mountLocal('history'); else if(k==='home') refreshContinue();
