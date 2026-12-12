@@ -541,7 +541,7 @@ function loadHls() {
 }
 
 function stopPlayer() {
-  if (tracker) { tracker.flush(true); tracker = null; }
+  if (tracker) { tracker.flush(true); if (tracker.stop) tracker.stop(); tracker = null; }
   if (hls) { try { hls.destroy(); } catch (e) { /* bỏ qua */ } hls = null; }
   const p = $('#player');
   if (p) {
@@ -755,7 +755,7 @@ function renderAlt(m3, em, mode) {
       '<button class="chip" data-mode="hls" aria-pressed="' + (mode === 'hls') + '">Luồng trực tiếp</button>' +
       '<button class="chip" data-mode="embed" aria-pressed="' + (mode === 'embed') + '">Trình phát dự phòng</button></div>');
   }
-  if (mode === 'embed') parts.push('<p class="note">Trình phát dự phòng không báo được giây đang xem nên không tự tiếp tục được.' + (m3 ? ' Hãy chọn “Luồng trực tiếp” để lưu vị trí xem.' : ' Tập này chỉ có trình phát nhúng.') + '</p>');
+  if (mode === 'embed') parts.push('<p class="note">Trình phát nhúng không cho web đọc giây đang xem, nên app chỉ <b>ước lượng</b> vị trí theo thời gian bạn xem (không tính lúc tạm dừng).' + (m3 ? ' Chọn “Luồng trực tiếp” để lưu chính xác.' : '') + '</p><div id="embedHint"></div>');
   const open = mode === 'embed' ? em : (m3 || em);
   if (open) parts.push('<a class="link" href="' + esc(open) + '" target="_blank" rel="noopener noreferrer">Mở trình phát ở tab mới</a>');
   a.innerHTML = parts.join('');
@@ -769,6 +769,51 @@ function mountEmbed(box, url) {
   f.setAttribute('allowfullscreen', '');
   f.title = 'Trình phát phim';
   box.append(f);
+  attachEmbedProgress(f);
+}
+
+/* Tìm giây đang xem trong tin nhắn (postMessage) mà một số trình phát nhúng gửi ra */
+function findTime(o, depth) {
+  depth = depth || 0;
+  if (!o || typeof o !== 'object' || depth > 3) return null;
+  const num = v => typeof v === 'number' && isFinite(v) ? v : (typeof v === 'string' && v.trim() !== '' && isFinite(+v) ? +v : null);
+  let p = null, d = null;
+  for (const k of ['currentTime', 'current_time', 'position', 'currentPosition', 'seconds', 'time']) if (k in o && num(o[k]) != null) { p = num(o[k]); break; }
+  for (const k of ['duration', 'duration_time', 'total', 'totalTime']) if (k in o && num(o[k]) != null) { d = num(o[k]); break; }
+  if (p != null) return { p, d: d || 0 };
+  for (const k in o) { const r = findTime(o[k], depth + 1); if (r) return r; }
+  return null;
+}
+
+/* Trình phát nhúng khác tên miền nên không đọc được currentTime: dùng tin nhắn nếu có, không thì ước lượng theo thời gian xem */
+function attachEmbedProgress(f) {
+  const slug = cur.slug, ep = cur.eps[cur.sIdx].items[cur.eIdx].slug || String(cur.eIdx);
+  const prev = posGet(slug, ep);
+  let base = 0, acc = 0, lastTick = Date.now(), real = false, realP = 0, dur = 0;
+  const tick = () => { const n = Date.now(); if (!document.hidden) acc += (n - lastTick) / 1000; lastTick = n; };
+  const flush = force => {
+    tick();
+    const p = real ? realP : base + acc;
+    if (p < 5) return;
+    if (dur > 0 && (p / dur > 0.95 || dur - p < 45)) posSet(slug, ep, 0, dur); else posSet(slug, ep, p, dur);
+    cloudPushSoon(slug, !!force);
+  };
+  const onMsg = e => {
+    if (e.source !== f.contentWindow) return;
+    let d = e.data;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (x) { return; } }
+    const r = findTime(d); if (!r) return;
+    real = true; realP = r.p; if (r.d) dur = r.d;
+    const h = $('#embedHint'); if (h) h.innerHTML = '';
+  };
+  window.addEventListener('message', onMsg);
+  const timer = setInterval(() => flush(false), 5000);
+  tracker = { flush, stop() { clearInterval(timer); window.removeEventListener('message', onMsg); } };
+  const h = $('#embedHint');
+  if (h && prev > 0) {
+    h.innerHTML = '<p class="note">Lần trước bạn xem tới khoảng <b>' + esc(fmtT(prev)) + '</b>. Hãy tua tới mốc này trong trình phát rồi bấm nút bên dưới để app tiếp tục ghi nhớ từ đó.</p><button class="btn" id="embedSeek">Tôi đã tua tới ' + esc(fmtT(prev)) + '</button>';
+    $('#embedSeek').onclick = () => { tick(); base = prev; acc = 0; h.innerHTML = '<p class="note">Đã tiếp tục ghi nhớ từ ' + esc(fmtT(prev)) + '.</p>'; };
+  }
 }
 
 function attachProgress(v, box) {
@@ -778,19 +823,26 @@ function attachProgress(v, box) {
   const flush = force => {
     const d = v.duration, p = v.currentTime;
     if (!isFinite(d) || d <= 0 || p < 5) return;
+    if (startAt > 0 && !resumed && p < startAt - 3) return; /* chưa tua xong thì không ghi đè vị trí cũ */
     if (p / d > 0.95 || d - p < 45) posSet(slug, ep, 0, d); else posSet(slug, ep, p, d);
     cloudPushSoon(slug, !!force);
   };
   tracker = { flush };
-  v.addEventListener('loadedmetadata', () => {
-    if (resumed) return; resumed = true;
-    if (startAt > 0 && v.duration - startAt > 30) {
-      if (Math.abs(v.currentTime - startAt) > 3) { try { v.currentTime = startAt; } catch (e) { /* bỏ qua */ } }
+  /* Safari iOS hay bỏ qua lệnh tua ở loadedmetadata: thử lại ở nhiều thời điểm cho tới khi vào đúng vị trí */
+  let toasted = false;
+  setTimeout(() => { resumed = true; }, 15000); /* quá 15s thì thôi chờ tua, cho phép lưu bình thường */
+  const resume = () => {
+    if (startAt <= 0 || !isFinite(v.duration) || v.duration - startAt <= 30) return;
+    if (Math.abs(v.currentTime - startAt) > 3 && !resumed) { try { v.currentTime = startAt; } catch (e) { /* bỏ qua */ } }
+    if (Math.abs(v.currentTime - startAt) <= 3) resumed = true;
+    if (!toasted) {
+      toasted = true;
       const t = document.createElement('div');
       t.className = 'resume-toast'; t.textContent = 'Tiếp tục từ ' + fmtT(startAt);
       box.append(t); setTimeout(() => t.remove(), 5000);
     }
-  });
+  };
+  ['loadedmetadata', 'loadeddata', 'canplay', 'playing'].forEach(ev => v.addEventListener(ev, resume));
   v.addEventListener('timeupdate', () => { const n = Date.now(); if (n - last > 3000) { last = n; flush(false); } });
   v.addEventListener('pause', () => flush(true));
   v.addEventListener('ended', () => flush(true));
@@ -831,11 +883,20 @@ function saveHistory(it) {
   countView(slug, m);
 }
 
+function m3FromEmbed(u) {
+  try {
+    const x = new URL(u);
+    for (const [, v] of x.searchParams) if (/^https?:\/\/.+\.m3u8(\?|$)/i.test(v)) return v;
+    if (/\.m3u8$/i.test(x.pathname)) return u;
+  } catch (e) { /* bỏ qua */ }
+  return '';
+}
+
 async function play() {
   if (!cur) return;
   const sv = cur.eps[cur.sIdx], it = sv && sv.items[cur.eIdx];
   if (!it) return;
-  const m3 = safeUrl(it.m3u8), em = safeUrl(it.embed);
+  const em = safeUrl(it.embed), m3 = safeUrl(it.m3u8) || m3FromEmbed(em);
   stopPlayer();
   const token = ++playToken;
   cur.playing = true;
